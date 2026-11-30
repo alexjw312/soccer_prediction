@@ -6,8 +6,11 @@ database session is set to read-only, so a bug here cannot change any data.
 
 Run it with: python -m soccer_forecasting serve, then open http://127.0.0.1:8000
 (the dashboard) or http://127.0.0.1:8000/docs (the API's own documentation). The
-dashboard's pages (/, /table, /model-performance, /how-it-works, /match/{id} and
-/team/{id}) are built in dashboard.py; the JSON routes are here.
+dashboard's pages (/, /table, /model-performance, /model-comparison, /how-it-works,
+/match/{id} and /team/{id}) are built in dashboard.py; the JSON routes are here.
+
+Every forecast route returns the main model's forecasts only. The challenger's
+(config/challenger.json) are kept for comparison and shown on /model-comparison.
 
 In public (Render, see render.yaml) it runs as uvicorn soccer_forecasting.api:create_app
 --factory, with a login that may only read DASHBOARD_READS (see dashboard_login.py).
@@ -30,7 +33,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
 from . import PROJECT_ROOT, dashboard, team_colours
-from .dashboard import ATTRIBUTION
+from .dashboard import ATTRIBUTION, MAIN_ONLY
 from .env import load_env
 from .features import cutoff_offset_days
 from .live_loading import live_config
@@ -45,7 +48,7 @@ DASHBOARD_READS = ("job_runs", "matches", "model_runs", "prediction_results", "p
 
 STATIC = Path(__file__).parent / "static"
 
-FORECAST_SQL = """
+FORECAST_SQL = f"""
     SELECT r.prediction_id, r.match_id, h.team_name AS home, a.team_name AS away,
            r.kickoff_utc, r.forecast_for_date, r.p_home, r.p_draw, r.p_away,
            r.generated_at_utc, r.information_cutoff_utc, r.feature_cutoff_date,
@@ -55,6 +58,7 @@ FORECAST_SQL = """
     JOIN matches m ON m.match_id = r.match_id
     JOIN teams h ON h.team_id = m.home_team_id
     JOIN teams a ON a.team_id = m.away_team_id
+    WHERE r.{MAIN_ONLY}
 """
 
 
@@ -115,9 +119,11 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
                                  ORDER BY retrieved_at_utc DESC LIMIT 1""", (config["provider"],)).fetchone()
         model = conn.execute("""SELECT model_run_id, created_at FROM model_runs WHERE purpose = 'deployment'
                                 ORDER BY created_at DESC, model_run_id DESC LIMIT 1""").fetchone()
+        challenger = conn.execute("""SELECT model_run_id FROM model_runs WHERE purpose = 'challenger'
+                                     ORDER BY created_at DESC, model_run_id DESC LIMIT 1""").fetchone()
         job = conn.execute("""SELECT job, status, finished_at FROM job_runs
                               ORDER BY finished_at DESC LIMIT 1""").fetchone()
-        saved = conn.execute("SELECT count(*) AS n FROM predictions").fetchone()["n"]
+        saved = conn.execute(f"SELECT count(*) AS n FROM predictions WHERE {MAIN_ONLY}").fetchone()["n"]
         age = (now() - latest["retrieved_at_utc"]).total_seconds() / 3600 if latest else None
         status = ("no live data" if latest is None
                   else "stale" if age > config["max_snapshot_age_hours"] else "ok")
@@ -127,6 +133,7 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
                 "latest_snapshot_age_hours": round(age, 1) if age is not None else None,
                 "max_snapshot_age_hours": config["max_snapshot_age_hours"],
                 "deployment_model_run": model["model_run_id"] if model else None,
+                "challenger_model_run": challenger["model_run_id"] if challenger else None,
                 "last_job": job, "saved_forecasts": saved, "attribution": ATTRIBUTION}
 
     @app.get("/healthz")
@@ -144,7 +151,7 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
                           conn=Depends(database)):
         """Saved forecasts for one match day (default: today in London)."""
         day = day or now().astimezone(zone).date()
-        rows = conn.execute(FORECAST_SQL + " WHERE r.forecast_for_date = %s ORDER BY r.kickoff_utc, h.team_name",
+        rows = conn.execute(FORECAST_SQL + " AND r.forecast_for_date = %s ORDER BY r.kickoff_utc, h.team_name",
                             (day,)).fetchall()
         body = {"date": day, "forecasts": [_forecast(r) for r in rows], "attribution": ATTRIBUTION}
         if not rows:
@@ -154,29 +161,30 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
     @app.get("/forecasts/upcoming")
     def upcoming_forecasts(conn=Depends(database)):
         """Saved forecasts for matches that have not kicked off yet."""
-        rows = conn.execute(FORECAST_SQL + """ WHERE r.kickoff_utc > %s AND r.match_status = 'scheduled'
+        rows = conn.execute(FORECAST_SQL + """ AND r.kickoff_utc > %s AND r.match_status = 'scheduled'
                                                AND r.on_forecast_date ORDER BY r.kickoff_utc, h.team_name""",
                             (now(),)).fetchall()
         return {"forecasts": [_forecast(r) for r in rows], "attribution": ATTRIBUTION}
 
     @app.get("/matches/{match_id}/forecasts")
     def match_forecasts(match_id: int, conn=Depends(database)):
-        """Every forecast ever saved for one match, oldest first."""
+        """Every forecast the main model saved for one match, oldest first."""
         if conn.execute("SELECT 1 FROM matches WHERE match_id = %s", (match_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail=f"no match with id {match_id}")
-        rows = conn.execute(FORECAST_SQL + " WHERE r.match_id = %s ORDER BY r.generated_at_utc",
+        rows = conn.execute(FORECAST_SQL + " AND r.match_id = %s ORDER BY r.generated_at_utc",
                             (match_id,)).fetchall()
         return {"match_id": match_id, "forecasts": [_forecast(r) for r in rows], "attribution": ATTRIBUTION}
 
     def upcoming_fixtures_rows(conn, limit: int) -> list[dict]:
         return conn.execute(
-            """SELECT m.match_id, m.kickoff_utc, m.match_date, h.team_name AS home, a.team_name AS away,
+            f"""SELECT m.match_id, m.kickoff_utc, m.match_date, h.team_name AS home, a.team_name AS away,
                       p.p_home, p.p_draw, p.p_away, p.generated_at_utc
                FROM matches m
                JOIN teams h ON h.team_id = m.home_team_id
                JOIN teams a ON a.team_id = m.away_team_id
                LEFT JOIN LATERAL (SELECT * FROM predictions p
                                   WHERE p.match_id = m.match_id AND p.forecast_for_date = m.match_date
+                                    AND p.{MAIN_ONLY}
                                   ORDER BY p.generated_at_utc DESC LIMIT 1) p ON true
                WHERE m.season = %s AND m.status = 'scheduled' AND m.kickoff_utc > %s
                ORDER BY m.kickoff_utc, h.team_name LIMIT %s""", (config["season"], now(), limit)).fetchall()
@@ -194,8 +202,8 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
 
     def performance_info(conn) -> dict:
         settled = conn.execute(
-            """SELECT result, log_loss, p_home, p_draw, p_away FROM prediction_results
-               WHERE match_status = 'completed' AND on_forecast_date""").fetchall()
+            f"""SELECT result, log_loss, p_home, p_draw, p_away FROM prediction_results
+               WHERE match_status = 'completed' AND on_forecast_date AND {MAIN_ONLY}""").fetchall()
         if not settled:
             return {"matches": 0, "message": "No forecasted match has been played yet."}
         share = dashboard.historical_shares(conn, cohort)
@@ -213,10 +221,12 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
 
     @app.get("/performance")
     def performance(conn=Depends(database)):
-        """How saved forecasts have done on matches played on their forecast day."""
+        """How the main model's saved forecasts have done on matches played on their forecast day."""
         return performance_info(conn)
 
     final_test = dashboard.final_test_summary(root)
+    challenger_rule = read_json(root / "config" / "challenger.json")
+    before = dashboard.validation_summary(root, challenger_rule["model"])
     cutoff_days = cutoff_offset_days(root)
     grounds = dashboard.stadiums(root)
     clubs = team_colours.load_clubs(root)
@@ -241,6 +251,11 @@ def create_app(root: Path = PROJECT_ROOT, connect=None, now=None) -> FastAPI:
     def performance_tab(conn=Depends(database)):
         return dashboard.performance_page(perf=performance_info(conn), scored=dashboard.scored_forecasts(conn),
                                           final=final_test, info=health_info(conn), zone=zone)
+
+    @app.get("/model-comparison", response_class=HTMLResponse, include_in_schema=False)
+    def comparison_tab(conn=Depends(database)):
+        return dashboard.comparison_page(comp=dashboard.model_comparison(conn, challenger_rule, config["season"]), rule=challenger_rule,
+                                         before=before, info=health_info(conn), zone=zone)
 
     @app.get("/how-it-works", response_class=HTMLResponse, include_in_schema=False)
     def how_it_works(conn=Depends(database)):

@@ -16,6 +16,8 @@
   update-clubs       copy each club's manager and squad from the newest stored download onto
                      teams (load-live also does this)
   train-deployment   refit the frozen model on every historical season (after the final test)
+  train-challenger   train the challenger (XGBoost, config/challenger.json) the same way; it
+                     forecasts alongside the main model for comparison only
   predict            save forecasts for today's matches (London date); --date to choose a day,
                      --preview to show forecasts for any day without saving them
   daily              fetch-live, load-live and predict for today, logged in job_runs
@@ -37,7 +39,7 @@ from .baseline import evaluate_baseline, write_report
 from .checks import configured_live_seasons, run_checks
 from .env import load_env
 from .features import FEATURE_VERSION, build_features
-from .deployment import train_deployment
+from .deployment import train_challenger, train_deployment
 from .final_evaluation import evaluate_final
 from .forecasting import ForecastError, forecast_day, london_date, record_job, run_daily
 from .live_loading import SNAPSHOTS, export_live, live_config, load_live, update_club_people
@@ -48,8 +50,8 @@ from .migrations import MigrationError, apply_migrations
 from .parsing import SourceDataError
 
 COMMANDS = ["init-db", "load-history", "check", "build-features", "evaluate-baseline",
-            "select-model", "evaluate-final", "fetch-live", "load-live", "export-live", "update-clubs", "train-deployment", "predict", "daily",
-            "serve", "create-dashboard-login"]
+            "select-model", "evaluate-final", "fetch-live", "load-live", "export-live", "update-clubs",
+            "train-deployment", "train-challenger", "predict", "daily", "serve", "create-dashboard-login"]
 
 
 def main() -> int:
@@ -225,16 +227,19 @@ def main() -> int:
                   if updated else "No stored teams download to read yet. Run daily or load-live first.")
             return 0
 
-        if args.command == "train-deployment":
+        if args.command in ("train-deployment", "train-challenger"):
+            challenger = args.command == "train-challenger"
             try:
-                run = train_deployment(conn, PROJECT_ROOT)
+                run = (train_challenger if challenger else train_deployment)(conn, PROJECT_ROOT)
             except (ProtocolError, RuntimeError) as error:
                 print(f"Training refused: {error}", file=sys.stderr)
                 return 1
             state = ("Trained and recorded" if run["created"] else
                      "Restored the recorded file of" if run.get("restored") else "Already trained; reusing")
-            print(f"{state} model run {run['model_run_id']}: {NAMES[run['model']]} on "
-                  f"{run['training_matches']} matches from every historical season.")
+            print(f"{state} {'challenger ' if challenger else ''}model run {run['model_run_id']}: "
+                  f"{NAMES[run['model']]} on {run['training_matches']} matches from every historical season.")
+            if challenger:
+                print("Its forecasts are saved alongside the main model's from the next run, for comparison only.")
             return 0
 
         if args.command in ("predict", "daily"):
@@ -259,7 +264,7 @@ def main() -> int:
                     if not args.preview:
                         record_job(conn, "predict", started, "succeeded",
                                    {"day": day, "fixtures": len(result.forecasts), "inserted": result.inserted,
-                                    "model_run_id": result.model_run_id})
+                                    "model_run_id": result.model_run_id, **result.challenger_details()})
             except (ForecastError, SourceDataError, LiveSourceError, ValueError) as error:
                 print(f"No forecasts saved: {error}", file=sys.stderr)
                 return 1
@@ -275,8 +280,16 @@ def main() -> int:
                 local = f.kickoff_utc.astimezone(ZoneInfo(zone))
                 print(f"  {local:%H:%M}  {f.home + ' v ' + f.away:<44} home {f.p_home:5.1%}  "
                       f"draw {f.p_draw:5.1%}  away {f.p_away:5.1%}")
+                if f.challenger:
+                    h, d, a = f.challenger
+                    print(f"         {'  challenger (XGBoost)':<44} home {h:5.1%}  draw {d:5.1%}  away {a:5.1%}")
             if not args.preview and result.forecasts:
                 print(f"Saved {result.inserted} new forecasts; {result.already_saved} were already saved.")
+                if result.challenger_run_id and not result.challenger_error:
+                    print(f"Challenger: saved {result.challenger_inserted} new forecasts, for comparison only.")
+            if result.challenger_error:
+                print(f"  Warning: the challenger failed ({result.challenger_error}). "
+                      f"The main forecasts above are not affected.")
             return 0
 
         if args.command == "select-model":

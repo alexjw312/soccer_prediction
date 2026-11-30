@@ -194,8 +194,8 @@ def new_name(names, prefix="dashboard_reader"):
     return names[-1]
 
 
-def test_every_page_works_under_the_read_only_login(forecasted, login_names):
-    db, root = forecasted
+def test_every_page_works_under_the_read_only_login(compared, login_names):
+    db, root = compared
     login = create_dashboard_login(db, schema_url(db), new_name(login_names))
     assert login["created"] and login["write_refused"] and login["reads"] == list(DASHBOARD_READS)
 
@@ -209,7 +209,7 @@ def test_every_page_works_under_the_read_only_login(forecasted, login_names):
         assert response.json() == as_owner.get(path).json(), path
     team_id = db.execute("SELECT home_team_id FROM matches WHERE match_id = %s", (match_id,)).fetchone()[0]
     for path in ("/", "/?date=2026-11-07", f"/match/{match_id}", f"/team/{team_id}", "/table", "/model-performance",
-                 "/how-it-works"):
+                 "/model-comparison", "/how-it-works"):
         page = as_reader.get(path)
         assert page.status_code == 200 and ATTRIBUTION in page.text, path
         assert page.text == as_owner.get(path).text, path

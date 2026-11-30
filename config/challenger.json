@@ -1,0 +1,14 @@
+{
+  "written": "2026-11-19, before the challenger saved any forecast",
+  "about": "XGBoost forecasts every match alongside the main model (logistic regression), for comparison only. It never replaces the main model: the public forecasts stay logistic regression's, whatever this comparison shows.",
+  "model": "xgboost",
+  "settings_from": "reports/model_validation.json, settings.xgboost: the settings its tuning chose before validation. Trained once, on the same seasons and with the same seed as the main model, and never retuned.",
+  "comparison": {
+    "matches": "completed matches of the current season (config/live.json) where both models saved a forecast for the day the match was played",
+    "score": "log loss per match; lower is better",
+    "difference": "XGBoost minus logistic regression, match by match; below zero means XGBoost did better",
+    "rule": "XGBoost is called clearly better only if the 95% paired bootstrap interval for the mean difference lies entirely below zero, and clearly worse only if it lies entirely above zero. Anything else is not clear yet. No verdict is given before min_matches compared matches, because with fewer the interval itself is not reliable.",
+    "min_matches": 100,
+    "bootstrap": {"reps": 2000, "seed": 20261110, "interval": 0.95}
+  }
+}

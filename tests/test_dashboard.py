@@ -1,4 +1,4 @@
-"""The dashboard's pages: the four tabs and a page per match.
+"""The dashboard's pages: the five tabs and a page per match and per team.
 
 Uses the generated season from live_helpers (round 11 kicks off at 14:00 UTC on
 Saturday 31 October 2026), the real history loaded by the ready fixture, and the
@@ -23,7 +23,8 @@ from soccer_forecasting.team_colours import load_clubs, match_colours
 
 UTC = timezone.utc
 AFTER_ROUND_11 = datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
-TABS = {"/": "Fixtures", "/table": "Table", "/model-performance": "Performance", "/how-it-works": "How it works"}
+TABS = {"/": "Fixtures", "/table": "Table", "/model-performance": "Performance",
+        "/model-comparison": "Model comparison", "/how-it-works": "How it works"}
 
 
 def text(html: str) -> str:

@@ -62,14 +62,16 @@ flowchart TB
 | provider_matches | one provider match id | Ties football-data.org ids to fixtures |
 | match_observations | one fixture as seen in one download | Every state ever downloaded |
 | result_first_seen (view) | one completed fixture | When its result was first downloaded: the live availability time |
-| model_runs | one trained model file | Settings, training seasons, data fingerprint, package versions, file hash |
+| model_runs | one trained model file | Settings, training seasons, data fingerprint, package versions, file hash; purpose `deployment` (the main model) or `challenger` (compared only) |
 | model_files | one model run | The model file itself; its hash must match model_runs (enforced by a foreign key on a generated hash column) |
 | predictions | one forecast for one match, by one model, for one match day | Three probabilities, cutoffs, generation time, data snapshot; never updated |
 | prediction_results (view) | one forecast | The forecast next to the result and its log loss |
 | job_runs | one run of a job | Status, timing, details or error |
 | live_download_files | one file of one download | The raw responses, kept privately; hashes computed by the database |
 
-The schema lives in [sql/001_schema.sql](../sql/001_schema.sql) to [sql/006_club_people.sql](../sql/006_club_people.sql), with the reasoning for each table in comments.
+The schema lives in [sql/001_schema.sql](../sql/001_schema.sql) to [sql/007_challenger.sql](../sql/007_challenger.sql), with the reasoning for each table in comments.
+
+Both models' forecasts live in predictions, so the same database rules (made before kickoff, never updated) hold for the challenger too. Every public page and API route reads the main model's forecasts only; the challenger's are read only by the Model comparison tab and the one line under a match's forecast. A test renders every page and route with and without the challenger's forecasts and requires them to be the same.
 
 ## Time and leakage
 

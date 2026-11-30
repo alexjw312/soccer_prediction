@@ -93,6 +93,17 @@ From [reports/model_validation.md](../reports/model_validation.md): the largest 
 
 For live forecasts the frozen model is refitted on all six seasons (2,280 matches) and recorded as a separate run from the one tested ([OPERATIONS.md](OPERATIONS.md)). From 21 November 2026, each saved forecast is scored when its match is played: the dashboard's performance section and /performance compare its log loss and accuracy with the historical shares and with one third each, counting only matches played on the day they were forecast for. That record is genuinely prospective; the numbers above are a careful backtest.
 
+## Live comparison with the challenger
+
+From the 2026/27 season, XGBoost (the runner-up, with its tuned settings: depth 2, 100 trees) is trained on the same six seasons as the live logistic regression and forecasts every match alongside it, for comparison only. It never replaces the main model. The rule was written in [config/challenger.json](../config/challenger.json) before its first forecast:
+
+- Only the current season's completed matches where both models saved a forecast for the match day count.
+- The difference per match is XGBoost's log loss minus logistic regression's; the 95% interval for its mean comes from a paired bootstrap (2,000 resamples, seed 20261110).
+- XGBoost is called clearly better only if the interval is entirely below zero, clearly worse only if entirely above. Anything else is "not clear yet".
+- No verdict before 100 compared matches, because with fewer the bootstrap interval is itself unreliable.
+
+Before the season, on validation, XGBoost was 0.0098 worse with an interval of −0.0047 to +0.0243 on 380 matches. A gap that small needs many hundreds of matches before an interval excludes zero, so the expected live answer for a long time is "not clear yet". The dashboard's Model comparison tab shows the current numbers.
+
 ## What these results do not show
 
 - **One test season.** 380 matches leave wide intervals, and the model's edge over the baseline is modest; differences between the two models were within noise.

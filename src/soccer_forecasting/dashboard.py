@@ -1,10 +1,12 @@
-"""The public web pages, as four tabs plus a page per match.
+"""The public web pages, as five tabs plus a page per match and per team.
 
 - Fixtures (/): one match day at a time. Rows show the teams and the kickoff time or
   score; a match's forecast is on its own page.
 - Table (/table): the league table, worked out from this season's results.
 - Performance (/model-performance): how the saved forecasts have scored, and the
   one-time test before going live.
+- Model comparison (/model-comparison): the main model against the challenger (XGBoost), which
+  forecasts every match alongside it for comparison only (config/challenger.json).
 - How it works (/how-it-works): the pipeline, the model and the rules, in plain words.
 - A match (/match/{id}): date, kickoff, stadium, managers, the forecast, each team's last
   five, the last five meetings, and what the model saw. Stadiums come from config/stadiums.csv.
@@ -13,7 +15,8 @@
   are copied from football-data.org's teams file each morning (live_loading.update_club_people).
 
 The pages only read saved rows (api.DASHBOARD_READS), so what a visitor sees is what
-was stored before kickoff. Team names come from the database and are always escaped.
+was stored before kickoff. Every page shows the main model's forecasts only (MAIN_ONLY); the
+challenger's appear on the Model comparison tab and in one line under a match's forecast. Team names come from the database and are always escaped.
 The font (Geist, SIL Open Font License) is served from this package, so the pages
 make no requests to other sites.
 
@@ -41,20 +44,26 @@ ATTRIBUTION = "Football data provided by the Football-Data.org API"
 HISTORY_CREDIT = "Historical results: OpenFootball football.json (CC0)"
 
 TABS = (("fixtures", "/", "Fixtures"), ("table", "/table", "Table"),
-        ("performance", "/model-performance", "Performance"), ("how", "/how-it-works", "How it works"))
+        ("performance", "/model-performance", "Performance"), ("comparison", "/model-comparison", "Model comparison"),
+        ("how", "/how-it-works", "How it works"))
+
+# Only the main model's forecasts are published. The challenger's (model_runs purpose 'challenger')
+# are read only for the Model comparison tab and the line under a match's forecast.
+MAIN_ONLY = "model_run_id IN (SELECT model_run_id FROM model_runs WHERE purpose = 'deployment')"
+MODEL_LABELS = {"logistic_regression": "Logistic regression", "xgboost": "XGBoost"}
 
 # (result code, css name, probability column)
 OUTCOMES = (("H", "home", "p_home"), ("D", "draw", "p_draw"), ("A", "away", "p_away"))
 ENDED = {"postponed": "Postponed", "abandoned": "Abandoned", "canceled": "Cancelled"}
 
-DAY_SQL = """
+DAY_SQL = f"""
     SELECT m.match_id, m.match_date, m.kickoff_utc, m.status, m.source_round, m.home_goals, m.away_goals,
            m.result, h.team_name AS home, a.team_name AS away, p.generated_at_utc
     FROM matches m
     JOIN teams h ON h.team_id = m.home_team_id
     JOIN teams a ON a.team_id = m.away_team_id
     LEFT JOIN LATERAL (SELECT generated_at_utc FROM predictions p
-                       WHERE p.match_id = m.match_id AND p.forecast_for_date = m.match_date
+                       WHERE p.match_id = m.match_id AND p.forecast_for_date = m.match_date AND p.{MAIN_ONLY}
                        ORDER BY p.generated_at_utc DESC LIMIT 1) p ON true
     WHERE m.season = %s AND m.match_date = %s
     ORDER BY m.kickoff_utc NULLS LAST, h.team_name
@@ -108,7 +117,7 @@ HEAD_TO_HEAD_SQL = """
     LIMIT 5
 """
 
-TEAM_FIXTURES_SQL = """
+TEAM_FIXTURES_SQL = f"""
     SELECT m.match_id, m.match_date, m.kickoff_utc, m.status, m.home_goals, m.away_goals, m.result,
            h.team_name AS home, a.team_name AS away, m.home_team_id = %(team)s AS at_home,
            CASE WHEN m.home_team_id = %(team)s THEN a.team_name ELSE h.team_name END AS opponent,
@@ -119,33 +128,48 @@ TEAM_FIXTURES_SQL = """
     JOIN teams h ON h.team_id = m.home_team_id
     JOIN teams a ON a.team_id = m.away_team_id
     LEFT JOIN LATERAL (SELECT generated_at_utc FROM predictions p
-                       WHERE p.match_id = m.match_id AND p.forecast_for_date = m.match_date
+                       WHERE p.match_id = m.match_id AND p.forecast_for_date = m.match_date AND p.{MAIN_ONLY}
                        ORDER BY p.generated_at_utc DESC LIMIT 1) p ON true
     WHERE m.season = %(season)s AND %(team)s IN (m.home_team_id, m.away_team_id)
     ORDER BY m.match_date, m.kickoff_utc NULLS LAST
 """
 
-LATEST_FORM_SQL = """
+LATEST_FORM_SQL = f"""
     SELECT p.match_id, p.forecast_for_date, p.feature_cutoff_date, p.features,
            m.home_team_id = %(team)s AS at_home, h.team_name AS home, a.team_name AS away
     FROM predictions p
     JOIN matches m ON m.match_id = p.match_id
     JOIN teams h ON h.team_id = m.home_team_id
     JOIN teams a ON a.team_id = m.away_team_id
-    WHERE %(team)s IN (m.home_team_id, m.away_team_id)
+    WHERE %(team)s IN (m.home_team_id, m.away_team_id) AND p.{MAIN_ONLY}
     ORDER BY p.generated_at_utc DESC
     LIMIT 1
 """
 
-SCORED_SQL = """
+SCORED_SQL = f"""
     SELECT r.match_id, r.match_date, h.team_name AS home, a.team_name AS away, m.home_goals, m.away_goals,
            r.result, r.p_home, r.p_draw, r.p_away, r.log_loss
     FROM prediction_results r
     JOIN matches m ON m.match_id = r.match_id
     JOIN teams h ON h.team_id = m.home_team_id
     JOIN teams a ON a.team_id = m.away_team_id
-    WHERE r.match_status = 'completed' AND r.on_forecast_date
+    WHERE r.match_status = 'completed' AND r.on_forecast_date AND r.{MAIN_ONLY}
     ORDER BY m.kickoff_utc DESC NULLS LAST, r.match_date DESC, h.team_name
+"""
+
+# Each model's newest forecast for every match, made for the day the match was played.
+COMPARISON_SQL = """
+    SELECT DISTINCT ON (r.match_id, mr.purpose)
+           r.match_id, mr.purpose, r.forecast_for_date, r.p_home, r.p_draw, r.p_away, r.log_loss,
+           r.match_status, r.result, m.kickoff_utc, m.home_goals, m.away_goals,
+           h.team_name AS home, a.team_name AS away
+    FROM prediction_results r
+    JOIN model_runs mr ON mr.model_run_id = r.model_run_id
+    JOIN matches m ON m.match_id = r.match_id
+    JOIN teams h ON h.team_id = m.home_team_id
+    JOIN teams a ON a.team_id = m.away_team_id
+    WHERE r.on_forecast_date AND m.season = %s
+    ORDER BY r.match_id, mr.purpose, r.generated_at_utc DESC
 """
 
 
@@ -198,6 +222,74 @@ def deployed_model(conn) -> dict | None:
            ORDER BY created_at DESC, model_run_id DESC LIMIT 1""").fetchone()
 
 
+def model_label(name: str) -> str:
+    return MODEL_LABELS.get(name, name.replace("_", " ").capitalize())
+
+
+def favourite(row: dict) -> str:
+    """The outcome a forecast made most likely."""
+    return max(OUTCOMES, key=lambda o: row[o[2]])[0]
+
+
+def comparison_verdict(matches: int, difference: dict | None, min_matches: int) -> str:
+    """The rule in config/challenger.json. difference is (challenger minus main) log loss per match."""
+    if matches == 0:
+        return "none"
+    if matches < min_matches or difference is None:
+        return "too_early"
+    low, high = difference["interval"]
+    if high < 0:
+        return "challenger_better"
+    if low > 0:
+        return "main_better"
+    return "not_clear"
+
+
+def model_comparison(conn, rule: dict, season: str) -> dict:
+    """The main model against the challenger, on this season's played matches where both saved a forecast."""
+    names = {r["purpose"]: r["model_name"] for r in conn.execute(
+        """SELECT DISTINCT ON (purpose) purpose, model_name FROM model_runs
+           ORDER BY purpose, created_at DESC, model_run_id DESC""").fetchall()}
+    by_match: dict[int, dict] = {}
+    for r in conn.execute(COMPARISON_SQL, (season,)).fetchall():
+        by_match.setdefault(r["match_id"], {})[r["purpose"]] = r
+    start = min((f["challenger"]["forecast_for_date"] for f in by_match.values() if "challenger" in f),
+                default=None)
+    paired = [(f["deployment"], f["challenger"]) for f in by_match.values() if {"deployment", "challenger"} <= f.keys()]
+    played = sorted(((m, c) for m, c in paired if m["match_status"] == "completed"), reverse=True,
+                    key=lambda pair: (pair[0]["forecast_for_date"], pair[0]["kickoff_utc"].isoformat()
+                                      if pair[0]["kickoff_utc"] else "", pair[0]["home"]))
+    missed = sum(1 for f in by_match.values()
+                 if "deployment" in f and "challenger" not in f and start is not None
+                 and f["deployment"]["match_status"] == "completed" and f["deployment"]["forecast_for_date"] >= start)
+    out = {"main": model_label(names.get("deployment", "logistic_regression")),
+           "challenger": model_label(names.get("challenger", rule.get("model", "xgboost"))),
+           "matches": len(played), "played": played, "start": start, "missed": missed, "season": season,
+           "first": played[-1][0]["forecast_for_date"] if played else None,
+           "last": played[0][0]["forecast_for_date"] if played else None,
+           "main_interval": None, "challenger_interval": None,
+           "waiting": sum(m["match_status"] == "scheduled" for m, _ in paired), "difference": None}
+    n = len(played)
+    if n:
+        main_losses = [m["log_loss"] for m, _ in played]
+        other_losses = [c["log_loss"] for _, c in played]
+        out.update(
+            main_log_loss=sum(main_losses) / n, challenger_log_loss=sum(other_losses) / n,
+            main_right=sum(favourite(m) == m["result"] for m, _ in played) / n,
+            challenger_right=sum(favourite(c) == c["result"] for _, c in played) / n,
+            agree=sum(favourite(m) == favourite(c) for m, c in played),
+            mean_difference=(sum(other_losses) - sum(main_losses)) / n)
+        if n >= 2:
+            from .metrics import bootstrap_interval, paired_difference  # numpy is loaded only for this tab
+            boot = rule["comparison"]["bootstrap"]
+            reps, seed, level = boot["reps"], boot["seed"], boot["interval"]
+            out["difference"] = paired_difference(other_losses, main_losses, reps, seed, level)
+            out["main_interval"] = list(bootstrap_interval(main_losses, reps, seed, level))
+            out["challenger_interval"] = list(bootstrap_interval(other_losses, reps, seed, level))
+    out["verdict"] = comparison_verdict(n, out["difference"], rule["comparison"]["min_matches"])
+    return out
+
+
 def first_season(conn) -> str | None:
     return conn.execute("SELECT min(season) AS season FROM matches").fetchone()["season"]
 
@@ -216,10 +308,15 @@ def match_detail(conn, match_id: int) -> dict | None:
                   p.data_snapshot, p.p_home, p.p_draw, p.p_away, p.features, p.model_run_id,
                   r.model_name, r.training_seasons, r.training_matches
            FROM predictions p JOIN model_runs r ON r.model_run_id = p.model_run_id
-           WHERE p.match_id = %s ORDER BY p.generated_at_utc""", (match_id,)).fetchall()
+           WHERE p.match_id = %s AND r.purpose = 'deployment' ORDER BY p.generated_at_utc""", (match_id,)).fetchall()
     on_date = [f for f in forecasts if f["forecast_for_date"] == match["match_date"]]
     match["forecast"] = on_date[-1] if on_date else None
     match["other_forecasts"] = [f for f in forecasts if f is not match["forecast"]]
+    match["challenger"] = None if match["forecast"] is None else conn.execute(
+        """SELECT p.p_home, p.p_draw, p.p_away, r.model_name
+           FROM predictions p JOIN model_runs r ON r.model_run_id = p.model_run_id
+           WHERE p.match_id = %s AND p.forecast_for_date = %s AND r.purpose = 'challenger'
+           ORDER BY p.generated_at_utc DESC LIMIT 1""", (match_id, match["match_date"])).fetchone()
     match["recent"] = {side: conn.execute(RECENT_SQL, {"team": match[f"{side}_team_id"],
                                                        "before": match["match_date"]}).fetchall()
                        for side in ("home", "away")}
@@ -248,6 +345,26 @@ def stadiums(root: Path) -> dict[str, tuple[str, str]]:
     """
     with (root / "config" / "stadiums.csv").open(newline="", encoding="utf-8") as handle:
         return {r["team_name"]: (r["stadium"], r["town"]) for r in csv.DictReader(handle)}
+
+
+def validation_summary(root: Path, challenger: str) -> dict | None:
+    """How the main model and the challenger compared when the model was chosen (reports/model_validation.json)."""
+    path = root / "reports" / "model_validation.json"
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        selected = report["selection"]["selected"]
+        step = next(s for s in report["selection"]["trace"]
+                    if s["candidate"] == challenger and s["compared_with"] == selected)
+        return {"seasons": report["validation"]["seasons"], "training": report["training"]["seasons"],
+                "matches": report["validation"]["matches"], "main": model_label(selected),
+                "challenger": model_label(challenger),
+                "main_log_loss": report["scores"][selected]["log_loss"],
+                "challenger_log_loss": report["scores"][challenger]["log_loss"],
+                "main_interval": report["scores"][selected]["log_loss_95ci"],
+                "challenger_interval": report["scores"][challenger]["log_loss_95ci"],
+                "difference": step["difference"]}
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return None
 
 
 def final_test_summary(root: Path) -> dict | None:
@@ -547,13 +664,257 @@ def performance_page(*, perf: dict, scored: list[dict], final: dict | None, info
     <section class="sheet" aria-labelledby="perf-title">
       <header class="sheet-head"><h1 id="perf-title">How the forecasts are doing</h1>
         <p class="meta">Every forecast is scored with log loss: the penalty for the chance it gave to what actually
-        happened. Giving it 100% scores 0; one third each always scores {math.log(3):.3f}. Lower is better.</p></header>
+        happened. Giving it 100% scores 0; one third each always scores {math.log(3):.3f}. Lower is better.
+        These are the main model's forecasts; the challenger's are on <a href="/model-comparison">Model
+        comparison</a>.</p></header>
       <div class="pad">{live}</div>
     </section>
     <section class="sheet" aria-labelledby="record-title"><h2 id="record-title">Every scored forecast</h2>
       {record}</section>
     {tested}"""
     return page("Forecast performance", body, info, zone, active="performance")
+
+
+# --- the model comparison tab ----------------------------------------------------------
+# Logistic regression wears categorical slot 1 (blue) and XGBoost slot 2 (orange), validated on both
+# page surfaces with the dataviz checker. Text stays in ink; a colour key sits beside every name.
+
+def lower_first(label: str) -> str:
+    """'logistic regression' inside a sentence; a name like 'XGBoost' stays as it is."""
+    return label[:1].lower() + label[1:] if label[1:2].islower() else label
+
+
+def model_key(role: str) -> str:
+    return f'<span class="key {role}" aria-hidden="true"></span>'
+
+
+def _ticks(low: float, high: float) -> tuple[float, float, list[float], int]:
+    """A rounded axis from low to high with four to seven ticks, and the decimals its labels need."""
+    span = max(high - low, 1e-6)
+    step = next((s for s in (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0) if span / s <= 6), 1.0)
+    start, stop = round(math.floor(low / step) * step, 6), round(math.ceil(high / step) * step, 6)
+    ticks = [round(start + k * step, 6) for k in range(int(round((stop - start) / step)) + 1)]
+    decimals = max(0, -math.floor(math.log10(step) + 1e-9))
+    return start, stop, ticks, decimals
+
+
+def interval_chart(rows: list[dict], *, label: str, reference: tuple[float, str] | None = None,
+                   sides: tuple[str, str] | None = None) -> str:
+    """Each row's value as a dot and its 95% interval as a line, on one shared axis.
+
+    rows: {"name", "role" ('main', 'challenger' or ''), "value", "interval" (or None)}.
+    reference: a value drawn as a dashed line with its label (one third each, or zero).
+    sides: what the left and right ends of the axis mean, under the axis."""
+    lows = [r["interval"][0] if r["interval"] else r["value"] for r in rows]
+    highs = [r["interval"][1] if r["interval"] else r["value"] for r in rows]
+    edges = lows + highs + ([reference[0]] if reference else [])
+    pad = (max(edges) - min(edges)) * 0.06 or 0.01
+    start, stop, ticks, decimals = _ticks(min(edges) - pad, max(edges) + pad)
+
+    def at(v: float) -> float:
+        return (v - start) / (stop - start) * 100
+    grid = "".join(f'<span class="iv-grid" style="left:{at(t):.2f}%"></span>' for t in ticks)
+    ref = ""
+    if reference:
+        ref = (f'<span class="iv-ref" style="left:{at(reference[0]):.2f}%"></span>')
+    body = []
+    for r in rows:
+        low, high = r["interval"] if r["interval"] else (r["value"], r["value"])
+        text = f'{r["value"]:.3f}' + (f' ({low:.3f} to {high:.3f})' if r["interval"] else "")
+        place = at(r["value"])
+        align = "start" if place < 18 else "end" if place > 82 else "mid"
+        body.append(
+            f'<div class="iv-row"><span class="iv-name">{model_key(r["role"]) if r["role"] else ""}'
+            f'{escape(r["name"])}</span>'
+            f'<div class="iv-track">{grid}{ref}'
+            f'<span class="iv-line {r["role"]}" style="left:{at(low):.2f}%;width:{max(at(high) - at(low), 0):.2f}%">'
+            f'</span><span class="iv-dot {r["role"]}" style="left:{place:.2f}%" title="{escape(r["name"])}: {text}">'
+            f'</span><span class="iv-value {align}" style="left:{place:.2f}%">{text}</span></div></div>')
+    axis = "".join(f'<span style="left:{at(t):.2f}%">{t:.{decimals}f}</span>' for t in ticks)
+    ref_label = (f'<span class="iv-ref-label" style="left:{at(reference[0]):.2f}%">{escape(reference[1])}</span>'
+                 if reference else "")
+    under = (f'<div class="iv-row iv-sides"><span></span><div><span>{sides[0]}</span><span>{sides[1]}</span></div></div>'
+             if sides else "")
+    words = "; ".join(f'{r["name"]} {r["value"]:.3f}' + (f', 95% interval {r["interval"][0]:.3f} to '
+                                                          f'{r["interval"][1]:.3f}' if r["interval"] else "")
+                      for r in rows)
+    return (f'<figure class="iv" role="img" aria-label="{escape(label)}: {escape(words)}.">'
+            f'<div class="iv-row iv-head"><span></span><div class="iv-track bare">{ref_label}</div></div>'
+            f'{"".join(body)}'
+            f'<div class="iv-row iv-axis"><span></span><div class="iv-track bare">{axis}</div></div>{under}</figure>')
+
+
+def _verdict(comp: dict, rule: dict) -> str:
+    main, other, n = comp["main"], comp["challenger"], comp["matches"]
+    minimum = rule["comparison"]["min_matches"]
+    if comp["verdict"] == "none":
+        text = (f"The first were saved for {long_day(comp['start'])}; the comparison starts once those matches "
+                f"are played." if comp["start"] else f"{escape(other)} has not saved a forecast yet.")
+        return (f'<div class="verdict"><p class="lead">No played match has both forecasts yet.</p>'
+                f'<p class="note">{text}</p></div>')
+    gap = comp["mean_difference"]
+    played = f"after {n} {'match' if n == 1 else 'matches'}"
+    if abs(gap) < 0.0005:
+        lead = f"Level {played}"
+    else:
+        ahead = other if gap < 0 else main
+        lead = f'{model_key("challenger" if gap < 0 else "main")}{escape(ahead)} is ahead by {abs(gap):.3f} in log loss {played}'
+    tag, text = {
+        "too_early": ("Too early to tell", f"A verdict needs {minimum} matches; {minimum - n} to go."),
+        "not_clear": ("Not clear yet", "The gap could still be luck: its 95% interval crosses zero."),
+        "challenger_better": (f"{escape(other)} clearly better",
+                              f"Its whole 95% interval is below zero. The site still shows "
+                              f"{escape(lower_first(main))}, as decided before the season."),
+        "main_better": (f"{escape(main)} clearly better", "Its whole 95% interval is above zero."),
+    }[comp["verdict"]]
+    return (f'<div class="verdict"><p class="lead">{lead}.</p>'
+            f'<p class="note"><span class="tag">{tag}</span> {text}</p></div>')
+
+
+def _comparison_record(comp: dict, shown: int = 10) -> str:
+    main, other = comp["main"], comp["challenger"]
+    codes = [code for code, _, _ in OUTCOMES]
+    rows = []
+    for m, c in comp["played"]:
+        k = codes.index(m["result"])
+        pm = whole_percents([m[x] for _, _, x in OUTCOMES])[k]
+        pc = whole_percents([c[x] for _, _, x in OUTCOMES])[k]
+        result = escape(outcome_name(m["result"], m["home"], m["away"]))
+
+        def chance(value: int, role: str, best: bool) -> str:
+            return (f'<td class="num chance{" hit" if best else ""}"><span class="val">{value}%</span>'
+                    f'<span class="mini" aria-hidden="true"><span class="mini-fill {role}" style="width:{value}%">'
+                    f'</span></span></td>')
+        rows.append(
+            f'<tr><td class="when">{short_day(m["forecast_for_date"])}</td>'
+            f'<td class="match"><a href="/match/{m["match_id"]}">{escape(m["home"])} {m["home_goals"]}–'
+            f'{m["away_goals"]} {escape(m["away"])}</a>'
+            f'<span class="m-sub">{short_day(m["forecast_for_date"])}, {result}</span></td>'
+            f'<td class="result">{result}</td>'
+            f'{chance(pm, "main", pm > pc)}{chance(pc, "challenger", pc > pm)}</tr>')
+
+    def table(body: list[str]) -> str:
+        return (f'<div class="scroll"><table class="record duel-record"><thead>'
+                f'<tr><th scope="col" rowspan="2">Date</th><th scope="col" rowspan="2">Match</th>'
+                f'<th scope="col" rowspan="2" class="result">Result</th>'
+                f'<th scope="colgroup" colspan="2" class="group">Chance each model gave this result</th></tr>'
+                f'<tr><th class="num" scope="col">{model_key("main")}{escape(main)}</th>'
+                f'<th class="num" scope="col">{model_key("challenger")}{escape(other)}</th></tr></thead>'
+                f'<tbody>{"".join(body)}</tbody></table></div>')
+    listed = table(rows[:shown])
+    if len(rows) > shown:
+        rest = len(rows) - shown
+        listed += (f'<details class="more"><summary><span class="when-closed">Show {rest} earlier</span>'
+                   f'<span class="when-open">Hide {rest} earlier</span></summary>{table(rows[shown:])}</details>')
+    return listed
+
+
+def comparison_page(*, comp: dict, rule: dict, before: dict | None, info: dict, zone) -> str:
+    main, other, n = comp["main"], comp["challenger"], comp["matches"]
+    e = escape
+    span = ""
+    if comp["first"]:
+        span = (short_day(comp["first"]) if comp["first"] == comp["last"]
+                else f'{short_day(comp["first"])} to {short_day(comp["last"])}')
+    w = comp["waiting"]
+    head = f"""
+    <section class="sheet" aria-labelledby="comparison-title">
+      <header class="sheet-head"><h1 id="comparison-title">Model comparison</h1>
+        <p class="meta">{model_key("main")}{e(main)} makes the site's forecasts. {model_key("challenger")}{e(other)}
+        forecasts the same matches on the side, only to be compared here.</p>
+      </header>
+      <div class="pad">{_verdict(comp, rule)}</div>
+      <dl class="info scope">
+        <div><dt>Season</dt><dd>{season_label(comp["season"])}, so far</dd></div>
+        <div><dt>Played matches compared</dt><dd>{n}{f'<span class="addr">{span}</span>' if span else ""}</dd></div>
+        <div><dt>Waiting for results</dt><dd>{w} {"match" if w == 1 else "matches"}</dd></div>
+      </dl>
+    </section>"""
+
+    side = ""
+    if n:
+        agree = comp["agree"]
+        charts = interval_chart(
+            [{"name": main, "role": "main", "value": comp["main_log_loss"], "interval": comp["main_interval"]},
+             {"name": other, "role": "challenger", "value": comp["challenger_log_loss"],
+              "interval": comp["challenger_interval"]}],
+            label="Log loss this season", reference=(math.log(3), "One third each"))
+        gap = ""
+        if comp["difference"]:
+            gap = f"""
+      <h3 class="sub">Is the gap real?</h3>
+      <p class="fine">{e(other)}'s log loss minus {e(lower_first(main))}'s, match by match. If the line crosses zero,
+      the gap could be luck.</p>
+      {interval_chart([{"name": "Difference", "role": "", "value": comp["difference"]["mean"],
+                        "interval": comp["difference"]["interval"]}],
+                      label=f"{other} minus {lower_first(main)}", reference=(0.0, "No difference"),
+                      sides=(f'{model_key("challenger")}{e(other)} better', f'{model_key("main")}{e(main)} better'))}"""
+        side = f"""
+    <section class="sheet" aria-labelledby="side-title"><h2 id="side-title">Side by side</h2>
+      <div class="pad">
+      <table class="duel"><thead><tr><th scope="col"><span class="sr">Measure</span></th>
+        <th class="num" scope="col">{model_key("main")}{e(main)}<span class="role">main</span></th>
+        <th class="num" scope="col">{model_key("challenger")}{e(other)}<span class="role">challenger</span></th></tr></thead>
+        <tbody>
+        <tr><th scope="row">Log loss <span class="hint">lower is better</span></th>
+          <td class="num">{comp["main_log_loss"]:.3f}</td><td class="num">{comp["challenger_log_loss"]:.3f}</td></tr>
+        <tr><th scope="row">Most likely outcome right</th><td class="num">{comp["main_right"]:.0%}</td>
+          <td class="num">{comp["challenger_right"]:.0%}</td></tr>
+        <tr><th scope="row">Same most likely outcome</th>
+          <td class="num both" colspan="2">{agree} of {n} matches</td></tr>
+        </tbody></table>
+      <h3 class="sub">Log loss this season, with 95% intervals</h3>
+      {charts}
+      {gap}
+      </div>
+    </section>"""
+
+    record = ""
+    if n:
+        missed = (f'<p class="fine pad">Left out: {comp["missed"]} played '
+                  f'{"match" if comp["missed"] == 1 else "matches"} without a forecast from {e(other)}.</p>'
+                  if comp["missed"] else "")
+        record = f"""
+    <section class="sheet" aria-labelledby="duel-record-title"><h2 id="duel-record-title">Match by match</h2>
+      <p class="note pad">Before kickoff, each model gave every outcome a chance. Here is the chance each gave to the
+      result that happened: higher is better, and the higher one is in bold.</p>
+      {_comparison_record(comp)}
+      {missed}
+    </section>"""
+
+    history = ""
+    if before:
+        d = before["difference"]
+        verdict = ("could be luck, so the simpler model was kept" if d["interval"][0] <= 0 <= d["interval"][1]
+                   else "was clear")
+        history = f"""
+    <section class="sheet" aria-labelledby="before-title"><h2 id="before-title">Before the season</h2>
+      <div class="pad">
+      <p class="note">How the two scored when the model was chosen: {", ".join(season_label(x) for x in before["seasons"])},
+      {before["matches"]} matches.</p>
+      {interval_chart([{"name": before["main"], "role": "main", "value": before["main_log_loss"],
+                        "interval": before["main_interval"]},
+                       {"name": before["challenger"], "role": "challenger", "value": before["challenger_log_loss"],
+                        "interval": before["challenger_interval"]}],
+                      label=f"Log loss on {', '.join(season_label(x) for x in before['seasons'])}",
+                      reference=(math.log(3), "One third each"))}
+      <p class="fine">{e(before["challenger"])} minus {e(lower_first(before["main"]))}: {d["mean"]:+.3f}, 95% interval
+      {d["interval"][0]:+.3f} to {d["interval"][1]:+.3f}. The gap {verdict}. A gap this small can take more than a
+      season to show clearly.</p>
+      </div>
+    </section>"""
+
+    rules = f"""
+    <section class="sheet" aria-labelledby="rule-title"><h2 id="rule-title">The rule, written down first</h2>
+      <div class="pad">
+      <p class="note">{e(other)} is called clearly better only if the whole line in "Is the gap real?" is below zero,
+      and only after {rule["comparison"]["min_matches"]} compared matches. Whatever it shows, the site keeps
+      {e(lower_first(main))}'s forecasts.</p>
+      <p class="links-row fine"><a href="{REPOSITORY}/blob/main/config/challenger.json">The rule as written</a>
+      <a href="{REPOSITORY}/blob/main/docs/EVALUATION.md">Evaluation</a></p>
+      </div>
+    </section>"""
+    return page("Model comparison", head + side + record + history + rules, info, zone, active="comparison")
 
 
 LINKS = "".join(f'<a href="{href}">{label}</a>' for href, label in (
@@ -590,6 +951,8 @@ def how_page(*, model: dict | None, cutoff_days: int, max_age_hours: int, info: 
       that is published late can never slip into a forecast.</p>
       <p>It was chosen by comparing models on past seasons with a rule written down before any were scored, then
       tested once on a season it had never seen. The Performance tab has the numbers.</p>
+      <p>The runner-up, XGBoost, also forecasts every match, at the same time and from the same numbers, but only
+      to be compared with the main model on the Model comparison tab. It never replaces the main model.</p>
       <h2>Rules that keep it honest</h2>
       <ul class="rules">
         <li>A forecast is saved only before kickoff; the database refuses anything later.</li>
@@ -651,9 +1014,22 @@ def _forecast_section(match: dict, zone) -> str:
         <div class="picks" role="group" aria-label="{words}">{"".join(cells)}</div>
         {split_bar(forecast, result=match["result"] if played else None)}
         <p class="fine">Saved {short_day(saved.date())} at {saved:%H:%M} UK time, {hours} h {minutes:02d} min before
-        kickoff, and never changed.{score}</p>
+        kickoff, and never changed.{score}</p>{_challenger_line(match)}
       </div>
     </section>"""
+
+
+def _challenger_line(match: dict) -> str:
+    """One line with the challenger's forecast, saved in the same run. It never replaces the forecast above."""
+    other = match.get("challenger")
+    if other is None:
+        return ""
+    words = forecast_words(other, escape(match["home"]), escape(match["away"]))
+    score = ""
+    if match["status"] == "completed":
+        score = f" Its score: {log_loss({**other, 'result': match['result']}):.3f}."
+    return (f'<p class="fine model-said">{escape(model_label(other["model_name"]))}, the challenger model, said: '
+            f'{words}{score} <a href="/model-comparison">Model comparison</a></p>')
 
 
 def _recent_list(recent: list[dict], clubs: dict[str, Club]) -> str:
@@ -1063,8 +1439,14 @@ def page(title: str, body: str, info: dict, zone, *, active: str) -> str:
   {escape(HISTORY_CREDIT)}.</p>
   <p><a href="{REPOSITORY}">Source code</a><a href="/docs">API</a></p>
 </footer>
+<script>{TAB_SCRIPT}</script>
 </body></html>"""
 
+
+# On a narrow screen the tabs scroll sideways; this keeps the open one in view. Nothing else is scripted.
+TAB_SCRIPT = ("(function(){var t=document.querySelector('.tabs'),a=t&&t.querySelector('[aria-current]');"
+              "if(!a)return;var d=a.getBoundingClientRect().right-t.getBoundingClientRect().right+40;"
+              "if(d>0)t.scrollLeft+=d})()")
 
 CSS = """
 @font-face{font-family:"Geist";font-weight:400;font-display:swap;src:url(/static/fonts/geist-sans-latin-400-normal.woff2) format("woff2")}
@@ -1073,11 +1455,13 @@ CSS = """
 :root{
   --page:#F1F3F5;--surface:#FFFFFF;--ink:#14202E;--ink-2:#4A5565;--ink-3:#5F6A79;--line:#E1E5EA;
   --home:#2A78D6;--draw:#8F8D86;--away:#EB6834;--focus:#1D5FB8;--hover:#F6F7F9;--warn:#9A5B00;
+  --model-main:#2A78D6;--model-other:#EB6834;
   --font:"Geist",system-ui,-apple-system,"Segoe UI",sans-serif;
 }
 @media (prefers-color-scheme:dark){:root{
   --page:#0E141B;--surface:#161E27;--ink:#E8EDF2;--ink-2:#A9B4C0;--ink-3:#8693A2;--line:#26313D;
   --home:#3987E5;--draw:#8A8983;--away:#D95926;--focus:#7FB0F0;--hover:#1B2530;--warn:#F0B35A;
+  --model-main:#3987E5;--model-other:#D95926;
 }}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
@@ -1322,10 +1706,80 @@ table{border-collapse:collapse}
 .foot p{max-width:80ch;margin-bottom:6px}
 .foot a{margin-right:16px}
 
+.verdict{padding-bottom:18px}
+.verdict .lead{font-size:20px;font-weight:600;letter-spacing:-.01em;line-height:1.3;max-width:46ch}
+.verdict .note{margin-top:8px}
+.verdict .tag{margin-right:4px;vertical-align:1px;color:var(--ink)}
+.sheet>.fine.pad:last-child{padding-bottom:18px;margin-top:0}
+.duel{width:100%;max-width:600px;font-size:14px}
+.duel th,.duel td{padding:8px 0;border-top:1px solid var(--line);font-weight:400;text-align:left}
+.duel .num{text-align:right}
+.duel thead th{border-top:0;font-weight:600;color:var(--ink);padding-top:0;vertical-align:bottom}
+.duel .role{display:block;font-size:12px;color:var(--ink-3);font-weight:400}
+.duel tbody th{color:var(--ink-2)}
+.duel td{font-weight:500;width:30%}
+.iv{margin:10px 0 18px;max-width:640px}
+.iv-row{display:grid;grid-template-columns:150px minmax(0,1fr);align-items:center;column-gap:14px}
+.iv-name{display:flex;align-items:center;gap:7px;font-size:14px;color:var(--ink);line-height:1.3;align-self:end;
+  padding-bottom:5px}
+.iv-track{position:relative;height:46px}
+.iv-track.bare{height:auto;min-height:18px}
+.iv-grid{position:absolute;top:0;bottom:0;border-left:1px solid var(--line)}
+.iv-ref{position:absolute;top:-4px;bottom:0;border-left:1.5px dashed var(--ink-3)}
+.iv-line{position:absolute;bottom:13px;height:2px;background:var(--ink-2)}
+.iv-line::before,.iv-line::after{content:"";position:absolute;top:-5px;width:2px;height:12px;background:inherit}
+.iv-line::before{left:-1px}.iv-line::after{right:-1px}
+.iv-dot{position:absolute;bottom:8px;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:var(--ink);
+  box-shadow:0 0 0 2px var(--surface)}
+.iv-line.main,.iv-dot.main{background:var(--model-main)}
+.iv-line.challenger,.iv-dot.challenger{background:var(--model-other)}
+.iv-value{position:absolute;bottom:23px;font-size:12.5px;font-weight:500;color:var(--ink);white-space:nowrap;
+  transform:translateX(-50%);background:var(--surface);padding:0 4px;border-radius:3px}
+.iv-value.start{transform:translateX(-8px)}.iv-value.end{transform:translateX(calc(-100% + 8px))}
+.iv-axis .iv-track span,.iv-ref-label{position:absolute;transform:translateX(-50%);font-size:12px;color:var(--ink-3);
+  white-space:nowrap}
+.iv-axis{margin-top:2px}
+.iv-axis .iv-track span:first-child{transform:none}.iv-axis .iv-track span:last-child{transform:translateX(-100%)}
+.iv-axis .iv-track{min-height:18px}
+.iv-head .iv-track{min-height:16px}
+.iv-sides>div{display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--ink-2);margin-top:4px}
+.iv-sides>div>span{display:inline-flex;align-items:center;gap:6px}
+.key{display:inline-block;flex:none;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:0}
+.iv-name .key,.iv-sides .key{margin-right:0}
+.key.main{background:var(--model-main)}.key.challenger{background:var(--model-other)}
+.sheet .sub{font-size:14px;margin:18px 0 2px}
+.duel .hint{display:block;font-size:12px;color:var(--ink-3)}
+.duel td.both{text-align:right;color:var(--ink-2);font-weight:400}
+.info.scope{margin:0;grid-template-columns:1fr 1.3fr 1fr}
+.duel-record th.group{text-align:center;padding-bottom:4px;border-bottom:1px solid var(--line)}
+.duel-record thead tr:last-child th{padding-top:6px}
+.duel-record td.result{color:var(--ink-2)}
+.duel-record .chance .val{display:inline-block;min-width:34px}
+.mini{display:inline-block;width:48px;height:6px;border-radius:3px;background:var(--hover);margin-left:8px;vertical-align:middle;
+  overflow:hidden}
+.mini-fill{display:block;height:100%;border-radius:3px}
+.mini-fill.main{background:var(--model-main)}.mini-fill.challenger{background:var(--model-other)}
+.duel-record thead tr:last-child th{white-space:nowrap}
+.m-sub{display:none}
+.sheet>.note.pad+.scroll{margin-top:12px}
+.model-said{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
+
 @media (max-width:640px){
   .wrap{padding-left:12px;padding-right:12px}
   .bar-row{flex-direction:column;gap:2px;padding-top:12px}
-  .tabs{gap:20px}
+  .tabs{gap:20px;padding-right:36px;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 36px),transparent);
+    mask-image:linear-gradient(to right,#000 calc(100% - 36px),transparent)}
+  .verdict .lead{font-size:18px}
+  .duel-record td.when,.duel-record thead tr:first-child th:first-child,.duel-record .result{display:none}
+  .duel-record td.match,.duel-record thead tr:first-child th:nth-child(2){white-space:normal;padding-left:16px}
+  .duel-record tbody td:nth-child(5),.duel-record thead tr:last-child th:last-child{padding-right:16px}
+  .duel-record thead tr:last-child th{white-space:normal;vertical-align:bottom}
+  .duel-record .mini{display:block;margin:4px 0 0 auto}
+  .m-sub{display:block;font-size:12px;color:var(--ink-3)}
+  .iv-row{grid-template-columns:1fr;row-gap:0}
+  .iv-row>span:first-child:empty{display:none}
+  .iv-name{margin-top:6px}
+  .info.scope{grid-template-columns:1fr}
   .sheet-head{padding:16px}
   .sheet-head h1{font-size:21px}
   .pad{padding-left:16px;padding-right:16px}

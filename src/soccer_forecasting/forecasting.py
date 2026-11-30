@@ -9,6 +9,11 @@ The policy (config/milestone0.json and config/live.json):
   missing its result, so stale data cannot pass for a fresh forecast;
 - a saved forecast is never changed; running again the same day adds nothing.
 
+If a challenger model has been trained (train-challenger), it forecasts the same
+matches from the same numbers in the same run, after the main model's forecasts
+are saved. Its forecasts are kept for comparison only. A failure in the challenger
+is recorded but never stops or changes the main model's forecasts.
+
 A preview applies the same rules to any day but saves nothing.
 """
 import hashlib
@@ -22,7 +27,7 @@ from zoneinfo import ZoneInfo
 import joblib
 import numpy as np
 
-from .deployment import stored_model_file
+from .deployment import CHALLENGER, MAIN, stored_model_file
 from .features import FEATURE_VERSION, compute_form, cutoff_offset_days
 from .live_loading import live_config, load_live
 from .live_source import fetch_snapshot, season_start_year
@@ -45,6 +50,7 @@ class Forecast:
     p_draw: float
     p_away: float
     saved: bool = False
+    challenger: tuple[float, float, float] | None = None  # comparison only, never the published forecast
 
 
 @dataclass
@@ -56,6 +62,17 @@ class ForecastDay:
     inserted: int = 0
     already_saved: int = 0
     already_done_at: datetime | None = None  # daily --if-needed: when today's successful run finished
+    challenger_run_id: int | None = None
+    challenger_inserted: int = 0
+    challenger_error: str | None = None  # set when the challenger failed; the main forecasts are unaffected
+
+    def challenger_details(self) -> dict:
+        """What the challenger did, for the job log."""
+        details = {"challenger_model_run_id": self.challenger_run_id,
+                   "challenger_inserted": self.challenger_inserted}
+        if self.challenger_error:
+            details["challenger_error"] = self.challenger_error
+        return details
 
 
 def london_date(moment: datetime, zone: str) -> date:
@@ -63,12 +80,25 @@ def london_date(moment: datetime, zone: str) -> date:
 
 
 def latest_model_run(conn, root: Path) -> tuple[int, object]:
+    """The main model: the newest deployment run."""
+    loaded = _load_model_run(conn, root, MAIN)
+    if loaded is None:
+        raise ForecastError("no deployment model yet; run train-deployment first")
+    return loaded
+
+
+def challenger_model_run(conn, root: Path) -> tuple[int, object] | None:
+    """The newest challenger run, or None if no challenger has been trained."""
+    return _load_model_run(conn, root, CHALLENGER)
+
+
+def _load_model_run(conn, root: Path, purpose: str) -> tuple[int, object] | None:
     row = conn.execute(
         """SELECT model_run_id, artifact_path, artifact_sha256, features, class_order FROM model_runs
-           WHERE purpose = 'deployment' AND feature_version = %s
-           ORDER BY created_at DESC, model_run_id DESC LIMIT 1""", (FEATURE_VERSION,)).fetchone()
+           WHERE purpose = %s AND feature_version = %s
+           ORDER BY created_at DESC, model_run_id DESC LIMIT 1""", (purpose, FEATURE_VERSION)).fetchone()
     if row is None:
-        raise ForecastError("no deployment model yet; run train-deployment first")
+        return None
     run_id, path, sha, features, classes = row
     file = root / path
     if file.exists():
@@ -79,8 +109,9 @@ def latest_model_run(conn, root: Path) -> tuple[int, object]:
         # A computer that starts empty (GitHub Actions) uses the copy kept in the database.
         data = stored_model_file(conn, run_id)
         if data is None:
+            command = "train-deployment" if purpose == MAIN else "train-challenger"
             raise ForecastError(f"model file {path} is missing and the database holds no copy; "
-                                f"run train-deployment on the computer that trained it")
+                                f"run {command} on the computer that trained it")
         if hashlib.sha256(data).hexdigest() != sha:
             raise ForecastError(f"the stored copy of model run {run_id} does not match its recorded hash")
     if list(features) != FEATURES or list(classes) != ["H", "D", "A"]:
@@ -163,21 +194,44 @@ def forecast_day(conn, root: Path, day: date, now: datetime, *, save: bool) -> F
     check_probabilities(P)
 
     snapshot = latest[0] if latest else None
+
+    def insert(model_run_id: int, match_id: int, kickoff: datetime, probs, values: dict) -> int:
+        return conn.execute(
+            """INSERT INTO predictions (match_id, model_run_id, feature_version, forecast_for_date,
+                                        feature_cutoff_date, information_cutoff_utc, generated_at_utc,
+                                        kickoff_utc, data_snapshot, p_home, p_draw, p_away, features)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+               ON CONFLICT (match_id, model_run_id, forecast_for_date) DO NOTHING""",
+            (match_id, model_run_id, FEATURE_VERSION, day, cutoff, now, now, kickoff, snapshot,
+             *map(float, probs), json.dumps(values))).rowcount
+
     for (match_id, kickoff, home, away), probs, values in zip(fixtures, P, feature_values):
         forecast = Forecast(match_id, kickoff, home, away, *map(float, probs))
         if save:
-            inserted = conn.execute(
-                """INSERT INTO predictions (match_id, model_run_id, feature_version, forecast_for_date,
-                                            feature_cutoff_date, information_cutoff_utc, generated_at_utc,
-                                            kickoff_utc, data_snapshot, p_home, p_draw, p_away, features)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                   ON CONFLICT (match_id, model_run_id, forecast_for_date) DO NOTHING""",
-                (match_id, run_id, FEATURE_VERSION, day, cutoff, now, now, kickoff, snapshot,
-                 forecast.p_home, forecast.p_draw, forecast.p_away, json.dumps(values))).rowcount
+            inserted = insert(run_id, match_id, kickoff, probs, values)
             forecast.saved = bool(inserted)
             result.inserted += inserted
             result.already_saved += 1 - inserted
         result.forecasts.append(forecast)
+
+    # The challenger runs only after the main forecasts are saved, and in its own transaction:
+    # whatever goes wrong with it is recorded and leaves the main forecasts as they are.
+    try:
+        challenger = challenger_model_run(conn, root)
+        if challenger is not None:
+            result.challenger_run_id, challenger_model = challenger
+            C = np.asarray(challenger_model.predict_proba(X), dtype=float)
+            check_probabilities(C)
+            with conn.transaction():
+                inserted = 0
+                for (match_id, kickoff, _, _), probs, values in zip(fixtures, C, feature_values):
+                    if save:
+                        inserted += insert(result.challenger_run_id, match_id, kickoff, probs, values)
+            result.challenger_inserted = inserted
+            for forecast, probs in zip(result.forecasts, C):
+                forecast.challenger = tuple(map(float, probs))
+    except Exception as error:
+        result.challenger_error = f"{type(error).__name__}: {error}"
     return result
 
 
@@ -217,5 +271,6 @@ def run_daily(conn, root: Path, now: datetime | None = None, fetch=fetch_snapsho
         raise
     record_job(conn, "daily", started, "succeeded", {
         "day": today, "snapshot": snapshot["snapshot"], "snapshots_loaded": sum(s.loaded for s in loaded),
-        "fixtures": len(result.forecasts), "inserted": result.inserted, "model_run_id": result.model_run_id})
+        "fixtures": len(result.forecasts), "inserted": result.inserted, "model_run_id": result.model_run_id,
+        **result.challenger_details()})
     return result

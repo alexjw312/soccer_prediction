@@ -79,6 +79,11 @@ def ready(db, project_copy):
         "feature_version": "form_v1", "random_seed": 20261110,
         "protocol_sha256": file_sha256(root / "config" / "milestone3.json")}))
     (reports / "final_test.json").write_text('{"note": "stand-in for the one-time final test"}')
+    (reports / "model_validation.json").write_text(json.dumps({
+        "protocol_sha256": file_sha256(root / "config" / "milestone3.json"),
+        "settings": {"logistic_regression": {"C": 0.03, "max_iter": 5000},
+                     "xgboost": json.loads((PROJECT_ROOT / "reports" / "model_validation.json")
+                                           .read_text())["settings"]["xgboost"]}}))
     add_snapshot(root, datetime(2026, 10, 30, 5, 0, tzinfo=timezone.utc), finished_rounds=10)
     load_live(db, root)
     return db, root
@@ -89,6 +94,33 @@ def trained(ready):
     from soccer_forecasting.deployment import train_deployment
     db, root = ready
     train_deployment(db, root)
+    return db, root
+
+
+@pytest.fixture
+def challenged(trained):
+    """The main model and the challenger (XGBoost) both trained."""
+    from soccer_forecasting.deployment import train_challenger
+    db, root = trained
+    train_challenger(db, root)
+    return db, root
+
+
+@pytest.fixture
+def compared(challenged):
+    """Both models' forecasts for round 11 (Saturday 31 October), scored with the results downloaded on
+    1 November, and both models' forecasts for round 12 (Saturday 7 November, saved at 06:00 UTC), not yet played."""
+    from datetime import timedelta
+    from live_helpers import add_snapshot
+    from soccer_forecasting.forecasting import forecast_day
+    db, root = challenged
+    forecast_day(db, root, datetime(2026, 10, 31).date(), datetime(2026, 10, 31, 6, 0, tzinfo=timezone.utc), save=True)
+    add_snapshot(root, datetime(2026, 11, 1, 5, 0, tzinfo=timezone.utc), finished_rounds=11)
+    load_live(db, root)
+    morning = datetime(2026, 11, 7, 6, 0, tzinfo=timezone.utc)
+    add_snapshot(root, morning - timedelta(hours=1), finished_rounds=11)
+    load_live(db, root)
+    forecast_day(db, root, morning.date(), morning, save=True)
     return db, root
 
 

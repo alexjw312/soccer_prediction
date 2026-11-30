@@ -78,6 +78,7 @@ load-live loads every snapshot not yet loaded, oldest first, each in its own tra
 ## Forecast real matches
 
     python -m soccer_forecasting train-deployment
+    python -m soccer_forecasting train-challenger
     python -m soccer_forecasting predict --preview --date 2026-11-21
     python -m soccer_forecasting daily
 
@@ -89,6 +90,10 @@ train-deployment refits the frozen model with its frozen settings on every histo
 - is never changed: running again the same day adds nothing, and a match moved to another day gets a new forecast for the new day.
 
 Every daily or predict run is logged in job_runs, including failures. prediction_results shows each forecast next to the result and its log loss once the match is played.
+
+### The challenger
+
+train-challenger trains XGBoost, the runner-up in model selection, with the settings its tuning chose before validation (reports/model_validation.json), on the same seasons with the same seed, and records it in model_runs with purpose `challenger` (config/challenger.json). From then on, predict and daily save its forecast for every match too: in the same run, from the same 16 numbers, under the same database rules, after the main forecasts are saved and in a transaction of its own. If the challenger fails, the main forecasts are kept, the run still succeeds, and job_runs records `challenger_error`. Its forecasts are for comparison only: every page and API route shows the main model's, the Model comparison tab compares the two, and the challenger never replaces the main model. The rule for the comparison's verdict is written in config/challenger.json.
 
 ## Run the dashboard locally
 
@@ -103,13 +108,14 @@ Then open http://127.0.0.1:8000 for the dashboard or http://127.0.0.1:8000/docs 
 | /team/{id} | One club: manager, stadium, next match, its part of the table, results and fixtures, form from its latest forecast, squad |
 | /table | Table tab: the league table from this season's results |
 | /model-performance | Performance tab: live scores, every scored forecast, and the one-time final test |
+| /model-comparison | Model comparison tab: the main model against the challenger on this season's played matches where both forecast, with each model's log loss and the difference drawn with 95% intervals, the chance each gave every result, and the verdict by the rule in config/challenger.json |
 | /how-it-works | How it works tab: the pipeline, the model and the rules, in plain words |
-| /health | Database status, newest download and its age, deployment model run, last job run |
+| /health | Database status, newest download and its age, deployment and challenger model runs, last job run |
 | /healthz | Always {"status": "ok"}, without touching the database: for the host's health checks |
 | /forecasts?date=YYYY-MM-DD | Saved forecasts for one match day (default: today in London) |
 | /forecasts/upcoming | Saved forecasts for matches not yet started |
 | /fixtures/upcoming | The next fixtures, each with its forecast or null until match day |
-| /matches/{id}/forecasts | Every forecast saved for one match |
+| /matches/{id}/forecasts | Every forecast the main model saved for one match |
 | /performance | Log loss and accuracy of forecasts for matches played on their forecast day, against historical shares and one third each |
 
 The web pages are built in src/soccer_forecasting/dashboard.py. Clubs are shown with a round badge in their colours and a three-letter code rather than their crests, which are the clubs' trademarks; src/soccer_forecasting/team_colours.py checks each pairing's colours for visibility and clashes, in light and dark mode. The font (Geist, SIL Open Font License) served from the package, so they load nothing from other sites. The service only reads saved forecasts and never recomputes one. Its database session is read-only, and every response carries the attribution "Football data provided by the Football-Data.org API".

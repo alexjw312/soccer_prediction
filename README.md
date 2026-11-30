@@ -12,7 +12,7 @@ Home win, draw and away win probabilities for Premier League matches. Each forec
 
 - Every morning it downloads this season's fixtures and results from football-data.org and keeps every download.
 - On match day, before kickoff, it computes each team's recent form from results that had actually been downloaded by then, and saves a forecast that is never changed afterwards.
-- A public dashboard has four tabs (fixtures, table, performance, how it works), a page per match with its forecast, each team's last five and the last five meetings, and a page per club with its fixtures, place in the table, manager and squad. A JSON API serves the forecasts.
+- A public dashboard has five tabs (fixtures, table, performance, model comparison, how it works), a page per match with its forecast, each team's last five and the last five meetings, and a page per club with its fixtures, place in the table, manager and squad. A JSON API serves the forecasts.
 
 ## How it works
 
@@ -50,6 +50,8 @@ Multiclass log loss on whole seasons (lower is better; 95% bootstrap intervals i
 
 The full analysis, with calibration tables, is in [docs/EVALUATION.md](docs/EVALUATION.md); the original reports are in [reports/](reports/). Live forecasts start on 21 November 2026, the first match day after deployment, and the dashboard scores them as results arrive.
 
+**A challenger runs alongside.** XGBoost, the runner-up, forecasts every live match too, in the same run, from the same numbers, under the same rules. Its forecasts are only compared, on the dashboard's Model comparison tab, and never replace logistic regression's. The verdict follows a rule written before its first forecast ([config/challenger.json](config/challenger.json)): XGBoost is called clearly better only if the 95% paired interval for the log-loss difference is entirely below zero, and not before 100 compared matches. With a gap of about 0.01 before the season, "not clear yet" is the expected answer for a long time.
+
 ## Design decisions
 
 - **No information from the future.** Features count only matches dated at least two days before match day. Live, a result counts only if it had been downloaded before the forecast was made (`result_first_seen`). The same SQL ([sql/features/form_v1.sql](sql/features/form_v1.sql)) builds the training features and the live ones, and a test checks they agree.
@@ -80,8 +82,8 @@ Live forecasts need a free football-data.org key. [docs/OPERATIONS.md](docs/OPER
 | Path | Contents |
 | --- | --- |
 | src/soccer_forecasting/ | Loading, checks, features, models, evaluation, live data, forecasting, API and dashboard, command line |
-| sql/ | Schema migrations (001–006), the feature query, and post-load data checks |
-| config/ | Data source and split, the model-selection protocol, live-data settings, team name mapping, stadiums, club colours |
+| sql/ | Schema migrations (001–007), the feature query, and post-load data checks |
+| config/ | Data source and split, the model-selection protocol, the challenger's comparison rule, live-data settings, team name mapping, stadiums, club colours |
 | reports/ | Baseline, model selection and final test reports, and the frozen model choice |
 | tests/ | Automated tests: parsing, loading, features, models, evaluation rules, live data, forecasting, API, cloud setup |
 | .github/workflows/ | The daily job and the test run |
